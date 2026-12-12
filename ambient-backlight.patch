@@ -1,0 +1,307 @@
+diff --git a/pebble/apps/system/settings/system.c b/pebble/apps/system/settings/system.c
+index 7f61c54..f41b471 100644
+--- a/pebble/apps/system/settings/system.c
++++ b/pebble/apps/system/settings/system.c
+@@ -539,7 +539,7 @@ static const char *s_debugging_titles[DebuggingItem_Count] = {
+   [DebuggingItemCoreDumpNow] = pbl_i18n_noop("CoreDump now"),
+   [DebuggingItemCoreDumpShortcut] = pbl_i18n_noop("CoreDump shortcut"),
+ #ifdef CONFIG_ALS
+-  [DebuggingItemALSThreshold] = pbl_i18n_noop("ALS Threshold"),
++  [DebuggingItemALSThreshold] = pbl_i18n_noop("Darkness Threshold"),
+ #endif
+ #ifdef CONFIG_ACCEL_SENSITIVITY
+   [DebuggingItemMotionSensitivity] = pbl_i18n_noop("Motion Sensitivity"),
+@@ -586,7 +586,7 @@ static void prv_debugging_draw_row_callback(GContext *ctx, const Layer *cell_lay
+   else if (cell_index->row == DebuggingItemALSThreshold) {
+     // Show current threshold value
+     uint32_t current_threshold = backlight_get_ambient_threshold();
+-    snprintf(data->als_threshold_buffer, sizeof(data->als_threshold_buffer), "%" PRIu32,
++    snprintf(data->als_threshold_buffer, sizeof(data->als_threshold_buffer), "%" PRIu32 " lux",
+              current_threshold);
+     subtitle_text = data->als_threshold_buffer;
+   }
+diff --git a/pebble/boards/obelix.conf b/pebble/boards/obelix.conf
+index eea8b97..6a8a252 100644
+--- a/pebble/boards/obelix.conf
++++ b/pebble/boards/obelix.conf
+@@ -31,7 +31,7 @@ CONFIG_SERVICE_ACCEL_MANAGER_SHAKE_THRESHOLD_MAX=24517
+ CONFIG_ORIENTATION_MANAGER=y
+ 
+ CONFIG_SERVICE_LIGHT_BACKLIGHT_ON_PERCENT=45
+-CONFIG_SERVICE_LIGHT_DARK_THRESHOLD=800
++CONFIG_SERVICE_LIGHT_DARK_THRESHOLD=150
+ CONFIG_SERVICE_LIGHT_DARK_THRESHOLD_DELTA=100
+ CONFIG_SERVICE_LIGHT_BACKLIGHT_DEFAULT_COLOR=0xFFBFA2
+ CONFIG_SERVICE_BATTERY_LOW_POWER_PERCENT=4
+diff --git a/pebble/services/light/console.c b/pebble/services/light/console.c
+index 7f34f4c..69c999c 100644
+--- a/pebble/services/light/console.c
++++ b/pebble/services/light/console.c
+@@ -8,9 +8,7 @@
+ #include <pbl/kernel/delay.h>
+ #include <pbl/shell/shell.h>
+ 
+-#include <pebble/services/clock.h>
+ #include <pebble/services/light.h>
+-#include <pebble/services/time.h>
+ 
+ #if defined(CONFIG_BACKLIGHT_SHELL) && defined(CONFIG_BACKLIGHT_HAS_COLOR)
+ #include <errno.h>
+@@ -92,27 +90,18 @@ PBL_SHELL_SUBCMD_ADD(sub_pebble_backlight, test, nullptr, "Turn the light on and
+ 
+ #if defined(CONFIG_BACKLIGHT_SHELL) && defined(CONFIG_BACKLIGHT_HAS_COLOR)
+ static void prv_day_night_status(const struct pbl_shell *sh) {
+-  struct pbl_tm now;
+-
+-  clock_get_time_tm(&now);
+-  pbl_shell_print(sh, "enabled=%d now=%02d:%02d sunrise=%u sunset=%u",
+-                  backlight_day_night_color_is_enabled(), now.tm_hour, now.tm_min,
+-                  backlight_get_sunrise_minute(), backlight_get_sunset_minute());
++  pbl_shell_print(sh, "automatic=%d ambient=%" PRIu32 " lux threshold=%" PRIu32 " lux",
++                  backlight_day_night_color_is_enabled(), light_get_ambient_gate_lux(),
++                  light_get_dark_threshold());
+   pbl_shell_print(sh, "day=%06" PRIx32 " night=%06" PRIx32, backlight_get_default_color(),
+                   backlight_get_night_color());
+ }
+ 
+-// Arms a green (day) -> red (night) switch one minute from now.
++// Uses green in bright conditions and red in darkness.
+ static int prv_cmd_backlight_day_night(const struct pbl_shell *sh, size_t argc, char **argv) {
+   if (strcmp(argv[1], "start") == 0) {
+-    struct pbl_tm now;
+-
+-    clock_get_time_tm(&now);
+-    const uint16_t sunrise = now.tm_hour * PBL_MIN_PER_HOUR + now.tm_min;
+     backlight_set_default_color(BACKLIGHT_COLOR_GREEN);
+     backlight_set_night_color(BACKLIGHT_COLOR_RED);
+-    backlight_set_sunrise_minute(sunrise);
+-    backlight_set_sunset_minute((sunrise + 1) % PBL_MIN_PER_DAY);
+     backlight_day_night_color_set_enabled(true);
+     light_enable(true);
+   } else if (strcmp(argv[1], "off") == 0) {
+diff --git a/pebble/services/light/service.c b/pebble/services/light/service.c
+index e9fd7be..a35c02d 100644
+--- a/pebble/services/light/service.c
++++ b/pebble/services/light/service.c
+@@ -4,14 +4,12 @@
+ #include <pbl/drivers/als.h>
+ #include <pbl/drivers/backlight.h>
+ 
+-#include <pebble/services/clock.h>
+ #include <pebble/services/light.h>
+ #include <pebble/services/light_level.h>
+ #ifdef CONFIG_BACKLIGHT_HAS_COLOR
+ #include <pbl/drivers/backlight.h>
+ #endif
+ #include <pbl/analytics/analytics.h>
+-#include <pbl/cron/cron.h>
+ #include <pbl/kernel/mutex.h>
+ #include <pbl/kernel/syscall.h>
+ #include <pbl/kernel/time.h>
+@@ -23,7 +21,6 @@
+ #include <kernel/events.h>
+ #include <kernel/low_power.h>
+ #include <kernel/pebble_tasks.h>
+-#include <pebble/services/time.h>
+ #include <services/light/als_screen_compensation.h>
+ 
+ PBL_LOG_MODULE_DEFINE(service_light, CONFIG_SERVICE_LIGHT_LOG_LEVEL);
+@@ -100,8 +97,6 @@ static bool s_app_rgb_override_valid;
+ //! When the refcount returns to zero, the override (if any) is re-applied.
+ static uint8_t s_color_preempt_refcount;
+ 
+-static struct pbl_cron_job s_sunrise_job;
+-static struct pbl_cron_job s_sunset_job;
+ #endif
+ 
+ //! For temporary disabling backlight (ie: low power mode)
+@@ -395,35 +390,14 @@ static void prv_update_intensity_analytics(uint8_t new_intensity_pct) {
+ }
+ 
+ #ifdef CONFIG_BACKLIGHT_HAS_COLOR
+-static bool prv_day_night_schedule_valid(void) {
+-  const uint16_t sunrise = backlight_get_sunrise_minute();
+-  const uint16_t sunset = backlight_get_sunset_minute();
+-
+-  return backlight_day_night_color_is_enabled() && sunrise < PBL_MIN_PER_DAY &&
+-         sunset < PBL_MIN_PER_DAY && sunrise != sunset;
+-}
+-
+-static bool prv_is_daytime(const struct pbl_tm *now) {
+-  const uint16_t minute = now->tm_hour * PBL_MIN_PER_HOUR + now->tm_min;
+-  const uint16_t sunrise = backlight_get_sunrise_minute();
+-  const uint16_t sunset = backlight_get_sunset_minute();
+-
+-  if (sunrise < sunset) {
+-    return minute >= sunrise && minute < sunset;
+-  }
+-  return minute >= sunrise || minute < sunset;
+-}
+-
+-//! LED color to drive when no app has set an override: the user's day color,
+-//! or the night color while the day/night schedule says so.
++//! LED color to drive when no app has set an override. When automatic color is
++//! enabled, the ambient sensor selects the night color below the wake threshold.
+ static uint32_t prv_get_system_color(void) {
+-  if (!prv_day_night_schedule_valid()) {
++  if (!backlight_day_night_color_is_enabled()) {
+     return backlight_get_default_color();
+   }
+ 
+-  struct pbl_tm now;
+-  clock_get_time_tm(&now);
+-  return prv_is_daytime(&now) ? backlight_get_default_color() : backlight_get_night_color();
++  return prv_als_is_light() ? backlight_get_default_color() : backlight_get_night_color();
+ }
+ 
+ static int prv_apply_rgb_color(void) {
+@@ -441,29 +415,7 @@ static void prv_apply_system_color_locked(void) {
+   pbl_mutex_unlock(&s_mutex);
+ }
+ 
+-static void prv_day_night_cron_callback(struct pbl_cron_job *job, void *data) {
+-  prv_apply_system_color_locked();
+-  pbl_cron_job_schedule(job);
+-}
+-
+-static void prv_schedule_daily_job(struct pbl_cron_job *job, uint16_t minute_of_day) {
+-  *job = (struct pbl_cron_job){
+-    .cb = prv_day_night_cron_callback,
+-    .minute = minute_of_day % PBL_MIN_PER_HOUR,
+-    .hour = minute_of_day / PBL_MIN_PER_HOUR,
+-    .mday = PBL_CRON_MDAY_ANY,
+-    .month = PBL_CRON_MONTH_ANY,
+-  };
+-  pbl_cron_job_schedule(job);
+-}
+-
+ void light_handle_color_prefs_changed(void) {
+-  pbl_cron_job_unschedule(&s_sunrise_job);
+-  pbl_cron_job_unschedule(&s_sunset_job);
+-  if (prv_day_night_schedule_valid()) {
+-    prv_schedule_daily_job(&s_sunrise_job, backlight_get_sunrise_minute());
+-    prv_schedule_daily_job(&s_sunset_job, backlight_get_sunset_minute());
+-  }
+   prv_apply_system_color_locked();
+ }
+ 
+diff --git a/pebble/shell/normal/prefs.c b/pebble/shell/normal/prefs.c
+index 9b519ed..f67afd8 100644
+--- a/pebble/shell/normal/prefs.c
++++ b/pebble/shell/normal/prefs.c
+@@ -1789,6 +1789,7 @@ void backlight_set_ambient_threshold(uint32_t threshold) {
+   }
+   prv_pref_set(PREF_KEY_BACKLIGHT_AMBIENT_THRESHOLD, &threshold, sizeof(threshold));
+   light_set_dark_threshold(threshold);
++  light_handle_color_prefs_changed();
+ }
+ 
+ #ifdef CONFIG_ORIENTATION_MANAGER
+diff --git a/pebble/tests/unit/services/test_light.c b/pebble/tests/unit/services/test_light.c
+index b83e8f2..3099b76 100644
+--- a/pebble/tests/unit/services/test_light.c
++++ b/pebble/tests/unit/services/test_light.c
+@@ -501,80 +501,57 @@ PBL_TEST(light, day_night_disabled_uses_default_color) {
+   pbl_test_assert_eq(pbl_cron_get_job_count(), 0);
+ }
+ 
+-PBL_TEST(light, day_night_picks_color_from_schedule) {
++PBL_TEST(light, automatic_color_uses_ambient_light_not_clock) {
+   prv_set_schedule(true, 6, 18);
+-
+-  light_enable(true);
+-  pbl_test_assert_eq(s_backlight_color, s_day_color);
+-  light_enable(false);
+-
++  s_als_raw = 1;
+   prv_set_time_of_day(23, 0);
+   light_enable(true);
+-  pbl_test_assert_eq(s_backlight_color, s_night_color);
+-  light_enable(false);
+-
+-  prv_set_time_of_day(5, 59);
+-  light_enable(true);
+-  pbl_test_assert_eq(s_backlight_color, s_night_color);
+-  light_enable(false);
+-
+-  prv_set_time_of_day(6, 0);
+-  light_enable(true);
+-  pbl_test_assert_eq(s_backlight_color, s_day_color);
+-}
+-
+-PBL_TEST(light, day_night_schedule_wraps_midnight) {
+-  prv_set_schedule(true, 22, 4);
+-
+-  prv_set_time_of_day(2, 0);
+-  light_enable(true);
+   pbl_test_assert_eq(s_backlight_color, s_day_color);
+   light_enable(false);
++}
+ 
++PBL_TEST(light, automatic_color_uses_night_color_in_daytime_darkness) {
++  prv_set_schedule(true, 6, 18);
++  s_als_raw = 0;
+   prv_set_time_of_day(12, 0);
+   light_enable(true);
+   pbl_test_assert_eq(s_backlight_color, s_night_color);
+ }
+ 
+-PBL_TEST(light, day_night_equal_times_disable_schedule) {
+-  prv_set_schedule(true, 6, 6);
+-
+-  prv_set_time_of_day(23, 0);
++PBL_TEST(light, configured_dark_threshold_controls_automatic_color) {
++  prv_set_schedule(true, 6, 18);
++  s_als_raw = 100;
++  light_set_dark_threshold(150);
+   light_enable(true);
++  pbl_test_assert_eq(s_backlight_color, s_night_color);
++
++  light_set_dark_threshold(50);
++  light_handle_color_prefs_changed();
+   pbl_test_assert_eq(s_backlight_color, s_day_color);
+-  pbl_test_assert_eq(pbl_cron_get_job_count(), 0);
+ }
+ 
+-PBL_TEST(light, day_night_schedules_cron_jobs) {
++PBL_TEST(light, automatic_color_does_not_schedule_clock_jobs) {
+   prv_set_schedule(true, 6, 18);
+-  pbl_test_assert_eq(pbl_cron_get_job_count(), 2);
+-
+-  prv_set_schedule(false, 6, 18);
+   pbl_test_assert_eq(pbl_cron_get_job_count(), 0);
+ }
+ 
+-PBL_TEST(light, day_night_cron_retints_lit_backlight) {
++PBL_TEST(light, clock_change_does_not_change_ambient_color) {
+   prv_set_schedule(true, 6, 18);
++  s_als_raw = 1;
+   light_enable(true);
+   pbl_test_assert_eq(s_backlight_color, s_day_color);
+ 
+-  prv_set_time_of_day(18, 0);
+-  pbl_cron_wakeup();
+-  pbl_test_assert_eq(s_backlight_color, s_night_color);
+-  pbl_test_assert_eq(pbl_cron_get_job_count(), 2);
+-
+-  fake_rtc_init(0, PBL_SEC_PER_DAY + 6 * PBL_SEC_PER_HOUR);
+-  pbl_cron_wakeup();
++  prv_set_time_of_day(23, 0);
++  light_handle_clock_change();
+   pbl_test_assert_eq(s_backlight_color, s_day_color);
+-  pbl_test_assert_eq(pbl_cron_get_job_count(), 2);
+ }
+ 
+-PBL_TEST(light, day_night_clock_change_retints_lit_backlight) {
+-  prv_set_schedule(true, 6, 18);
++PBL_TEST(light, preference_change_retints_from_current_ambient_light) {
++  s_als_raw = 0;
++  prv_set_schedule(false, 6, 18);
+   light_enable(true);
+   pbl_test_assert_eq(s_backlight_color, s_day_color);
+ 
+-  prv_set_time_of_day(23, 0);
+-  light_handle_clock_change();
++  prv_set_schedule(true, 6, 18);
+   pbl_test_assert_eq(s_backlight_color, s_night_color);
+ }
